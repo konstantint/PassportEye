@@ -1,5 +1,18 @@
 Changelog
 ---------
+    - (unreleased)
+        - Issue#63: When no valid MRZ is found, the pipeline now retries with a band of 5% of the image width
+          cleared on the left and right of the binary image (as in Hans Boone's original method) and keeps the
+          new result if it scores higher. This helps when the MRZ merges with the edge of the card or with a
+          patterned background at the side of the image, so that its region used to be rejected and no MRZ was
+          found at all. The step is TryClearBorder, which now provides 'mrz_final'; the result of
+          TryOtherMaxWidth is provided as 'mrz_max_width'.
+        - Issue#65: For MRZs printed with a thin font (e.g. Irish passports issued before 2020), whose strokes
+          break apart when binarized at their original size, BoxToMRZ now also tries upscaling the region to a
+          character height of about 36 px, binarizing it with a local (Sauvola) threshold and thickening the
+          strokes. As with the other attempts, the reading with the best check digit score is used.
+        - TryOtherMaxWidth (the second pass with max_width=1000) now also runs when only an invalid MRZ was found
+          (it used to run only when nothing was found at all), and keeps the result with the higher score.
     - (2.3.1)
         - Issue#38: read_mrz (and MRZPipeline) now also accept the image itself as a numpy array (e.g. an OpenCV frame
           converted to RGB, see README) or a PIL Image, image file contents as bytearray/memoryview or as an encoded uint8
