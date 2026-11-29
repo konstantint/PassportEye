@@ -331,7 +331,33 @@ class BoxToMRZ(object):
         if not mrz.valid:
             text, mrz = self._try_black_tophat(roi, text, mrz)
 
+        if not mrz.valid:
+            text, mrz = self._try_thicken(roi, text, mrz)
+
         return roi, text, mrz
+
+    def _try_thicken(self, roi, cur_text, cur_mrz, char_height=36):
+        """Attempts to improve the OCR result for MRZs printed with a thin font (Issue #65), whose strokes get broken
+        when the image is binarized at its original size, by scaling the image up, binarizing it with a local
+        threshold and thickening the strokes. The variants are judged by the check digits."""
+        # An MRZ has 2 or 3 lines, spaced about 1.5-2 character heights apart: estimate the scale from the roi height
+        n_lines = 3 if roi.shape[1] < roi.shape[0] * 7 else 2
+        scale_by = char_height / (roi.shape[0] / (n_lines * 1.8))
+        if scale_by > 1.2:
+            roi = transform.rescale(roi, min(scale_by, 6.0), order=3, mode='edge', channel_axis=None, anti_aliasing=False)
+        window_size = 2 * int(char_height * 1.5) + 1
+        roi_bw = (roi > filters.threshold_sauvola(roi, window_size=window_size)).astype(np.uint8) * 255
+        for thicken_by in [0, 3, 5]:
+            # Eroding the white background makes the dark strokes thicker
+            roi_v = roi_bw if thicken_by == 0 else morphology.erosion(roi_bw, _square_footprint(thicken_by))
+            new_text = ocr(roi_v, extra_cmdline_params=self.extra_cmdline_params)
+            new_mrz = MRZ.from_ocr(new_text)
+            if new_mrz.valid_score > cur_mrz.valid_score:
+                new_mrz.aux['method'] = 'thicken(%d)' % thicken_by
+                cur_text, cur_mrz = new_text, new_mrz
+                if cur_mrz.valid:
+                    break
+        return cur_text, cur_mrz
 
     def _try_larger_image(self, roi, cur_text, cur_mrz, filter_order=3):
         """Attempts to improve the OCR result by scaling the image. If the new mrz is better, returns it, otherwise returns
@@ -395,7 +421,7 @@ def _rerun_with_component(pipeline, name, component, mrz, method_suffix, skip_if
 
 class TryOtherMaxWidth(object):
     """
-    If mrz was not found so far in the current pipeline,
+    If no valid mrz was found so far in the current pipeline,
     changes the max_width parameter of the scaler to 1000 and reruns the pipeline again.
     """
 
@@ -406,14 +432,21 @@ class TryOtherMaxWidth(object):
         self.other_max_width = other_max_width
 
     def __call__(self, mrz, __pipeline__):
+        if mrz is not None and mrz.valid:
+            return mrz
         # We'll only try this if we see that img_binary.mean() is very small or img.mean() is very large (i.e. image is mostly white).
-        if mrz is None and (__pipeline__['img_binary'].mean() < 0.01 or __pipeline__['img'].mean() > 0.95):
+        if not (__pipeline__['img_binary'].mean() < 0.01 or __pipeline__['img'].mean() > 0.95):
+            return mrz
+        method_suffix = '|max_width(%d)' % self.other_max_width
+        if mrz is None:
+            # Nothing to lose: keep whatever is found
             __pipeline__.replace_component('scaler', Scaler(self.other_max_width))
             new_mrz = __pipeline__['mrz']
             if new_mrz is not None:
-                new_mrz.aux['method'] = new_mrz.aux.get('method', '') + '|max_width(%d)' % self.other_max_width
-            mrz = new_mrz
-        return mrz
+                new_mrz.aux['method'] = new_mrz.aux.get('method', '') + method_suffix
+            return new_mrz
+        # An invalid MRZ was found (e.g. by one of the fallbacks in BoxToMRZ): only replace it by a better one
+        return _rerun_with_component(__pipeline__, 'scaler', Scaler(self.other_max_width), mrz, method_suffix)
 
 
 class TryClearBorder(object):

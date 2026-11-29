@@ -95,3 +95,45 @@ def test_issue63_clear_border_restores_state(monkeypatch):
     assert p.components['boone'] is boone
     assert p['img_binary'] is img_binary  # Restored, not recomputed
 
+
+def _max_width_pipeline(score_by_width):
+    """A pipeline with the structure of MRZPipeline on a mostly white image,
+    where the "OCR" result depends on the width of img_small."""
+    import numpy as np
+    from passporteye.mrz.image import Scaler, TryOtherMaxWidth
+    from passporteye.mrz.text import MRZ
+    from passporteye.util.pipeline import Pipeline
+
+    def find_mrz(img_small):
+        mrz = MRZ.from_ocr('IDAUT10000999<6<<<<<<<<<<<<<<<\n7109094F1112315AUT<<<<<<<<<<<6\nMUSTERFRAU<<ISOLDE<<<<<<<<<<<<')
+        mrz.valid_score = score_by_width[img_small.shape[1]]
+        mrz.valid = False
+        mrz.aux['method'] = 'thicken(0)'
+        return mrz
+
+    p = Pipeline()
+    p.add_component('loader', lambda: np.ones((100, 2000)), provides=['img'], depends=[])
+    p.add_component('scaler', Scaler())
+    p.add_component('boone', lambda img_small: np.zeros_like(img_small, dtype=bool), provides=['img_binary'], depends=['img_small'])
+    p.add_component('mrz', find_mrz, provides=['mrz'], depends=['img_small'])
+    p.add_component('other_max_width', TryOtherMaxWidth())
+    return p
+
+
+def test_other_max_width_after_invalid_mrz():
+    # A weak (invalid) MRZ found at the default width must not prevent trying the larger width, which used to
+    # only be tried when no MRZ was found at all. The better result is used.
+    p = _max_width_pipeline({250: 2, 1000: 98})
+    mrz = p['mrz_final']
+    assert mrz.valid_score == 98
+    assert mrz.aux['method'] == 'thicken(0)|max_width(1000)'
+    assert p['img_small'].shape[1] == 1000
+
+
+def test_other_max_width_keeps_better_result():
+    p = _max_width_pipeline({250: 94, 1000: 50})
+    img_small = p['img_small']
+    mrz = p['mrz_final']
+    assert mrz.valid_score == 94
+    assert mrz.aux['method'] == 'thicken(0)'
+    assert p['img_small'] is img_small  # The pipeline state is restored
