@@ -131,13 +131,19 @@ def _square_footprint(size):
 class BooneTransform(object):
     """Processes `img_small` according to Hans Boone's method
     (http://www.pyimagesearch.com/2015/11/30/detecting-machine-readable-zones-in-passport-images/)
-    Outputs a `img_binary` - a result of threshold_otsu(closing(sobel(black_tophat(img_small)))"""
+    Outputs a `img_binary` - a result of threshold_otsu(closing(sobel(black_tophat(img_small)))
+
+    :param border_clear: when positive, this fraction of the image width is set to zero on the left and right side of
+        `img_binary` (as in the original method). This disconnects the MRZ from the edges of a card or from a patterned
+        background touching it (Issue #63). It is not done by default (see TryClearBorder), as it would cut off
+        the ends of an MRZ which spans the whole width of the image."""
 
     __depends__ = ['img_small']
     __provides__ = ['img_binary']
 
-    def __init__(self, square_size=5):
+    def __init__(self, square_size=5, border_clear=0.0):
         self.square_size = square_size
+        self.border_clear = border_clear
 
     def __call__(self, img_small):
         m = _square_footprint(self.square_size)
@@ -145,7 +151,12 @@ class BooneTransform(object):
         img_sob = abs(filters.sobel_v(img_th))
         img_closed = morphology.closing(img_sob, m)
         threshold = filters.threshold_otsu(img_closed)
-        return img_closed > threshold
+        img_binary = img_closed > threshold
+        border = int(round(img_binary.shape[1] * self.border_clear))
+        if border > 0:
+            img_binary[:, :border] = False
+            img_binary[:, -border:] = False
+        return img_binary
 
 
 class MRZBoxLocator(object):
@@ -354,6 +365,34 @@ class BoxToMRZ(object):
         return cur_text, cur_mrz
 
 
+def _score(mrz):
+    return -1 if mrz is None else mrz.valid_score
+
+
+def _same_boxes(boxes1, boxes2):
+    if boxes1 is None or boxes2 is None or len(boxes1) != len(boxes2):
+        return False
+    return all(np.allclose([a.center[0], a.center[1], a.width, a.height, a.angle],
+                           [b.center[0], b.center[1], b.width, b.height, b.angle]) for a, b in zip(boxes1, boxes2))
+
+
+def _rerun_with_component(pipeline, name, component, mrz, method_suffix, skip_if_same_boxes=False):
+    """Replaces the pipeline component `name` with `component` and recomputes the MRZ.
+    If the new MRZ is better than `mrz`, returns it, otherwise restores the previous state of the pipeline and returns `mrz`."""
+    saved = {k: v for k, v in pipeline.data.items() if k not in ('__data__', '__pipeline__')}
+    old_component = pipeline.components[name]
+    pipeline.replace_component(name, component)
+    new_mrz = None
+    if not (skip_if_same_boxes and _same_boxes(pipeline['boxes'], saved.get('boxes'))):
+        new_mrz = pipeline['mrz']
+    if _score(new_mrz) > _score(mrz):
+        new_mrz.aux['method'] = new_mrz.aux.get('method', '') + method_suffix
+        return new_mrz
+    pipeline.replace_component(name, old_component)
+    pipeline.data.update(saved)
+    return mrz
+
+
 class TryOtherMaxWidth(object):
     """
     If mrz was not found so far in the current pipeline,
@@ -377,6 +416,32 @@ class TryOtherMaxWidth(object):
         return mrz
 
 
+class TryClearBorder(object):
+    """
+    If no valid MRZ was found so far, clears a band of `border_clear` * width on the left and right of `img_binary`
+    and reruns the pipeline (Issue #63).
+
+    This helps when the MRZ is so close to the edge of a card (or to a patterned background) at the left or right
+    side of the image that they merge into a single region in `img_binary`, which is then rejected for not looking
+    like an MRZ. It does not help when the document lies in the middle of a patterned background.
+    The new result is only used if it is better, otherwise the state of the pipeline is restored.
+    """
+
+    __provides__ = ['mrz_final']
+    __depends__ = ['mrz_max_width', '__pipeline__']
+
+    def __init__(self, border_clear=0.05):
+        self.border_clear = border_clear
+
+    def __call__(self, mrz, __pipeline__):
+        if mrz is not None and mrz.valid:
+            return mrz
+        square_size = getattr(__pipeline__.components['boone'], 'square_size', 5)
+        # If clearing the border does not change the boxes, rerunning the OCR is pointless
+        return _rerun_with_component(__pipeline__, 'boone', BooneTransform(square_size, self.border_clear), mrz,
+                                     '|border_clear(%g)' % self.border_clear, skip_if_same_boxes=True)
+
+
 class MRZPipeline(Pipeline):
     """This is the "currently best-performing" pipeline for parsing MRZ from a given image file."""
 
@@ -389,7 +454,8 @@ class MRZPipeline(Pipeline):
         self.add_component('boone', BooneTransform())
         self.add_component('box_locator', MRZBoxLocator())
         self.add_component('mrz', FindFirstValidMRZ(extra_cmdline_params=extra_cmdline_params))
-        self.add_component('other_max_width', TryOtherMaxWidth())
+        self.add_component('other_max_width', TryOtherMaxWidth(), provides=['mrz_max_width'])
+        self.add_component('clear_border', TryClearBorder())
 
         # Step used by extract_mrz_rois (not even invoked by the standard result method)
         self.add_component('extractor', ExtractAllBoxes())
